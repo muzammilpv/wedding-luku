@@ -701,15 +701,41 @@
 
   main[hidden]{ display:none !important; }
 
-  /* ---------- music toggle ---------- */
+  /* ---------- persistent music toggle (visible on every page) ---------- */
   .mute-btn{
-    position:absolute; top:16px; right:16px; z-index:70;
-    width:38px; height:38px; border-radius:50%;
-    background:rgba(36,18,9,.55); border:1px solid rgba(198,161,91,.55);
-    color:var(--gold-light); font-size:15px;
-    display:flex; align-items:center; justify-content:center;
-    cursor:pointer; backdrop-filter:blur(3px);
-    box-shadow:0 4px 12px rgba(0,0,0,.35);
+    position:fixed;
+    top:max(14px, env(safe-area-inset-top));
+    right:14px;
+    z-index:90;
+    width:42px;
+    height:42px;
+    border-radius:50%;
+    background:rgba(36,18,9,.78);
+    border:1.5px solid rgba(230,205,143,.75);
+    color:var(--gold-light);
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    cursor:pointer;
+    backdrop-filter:blur(8px);
+    -webkit-backdrop-filter:blur(8px);
+    box-shadow:0 4px 16px rgba(0,0,0,.4), 0 0 0 2px rgba(36,18,9,.22);
+    transition:transform .2s ease, opacity .25s ease, background .25s ease;
+    padding:0;
+  }
+  .mute-btn:hover{ transform:scale(1.06); background:rgba(36,18,9,.92); }
+  .mute-btn:active{ transform:scale(.95); }
+  .mute-btn.is-off{
+    background:rgba(36,18,9,.58);
+    border-color:rgba(230,205,143,.45);
+    opacity:.85;
+  }
+  .mute-btn svg{ width:19px; height:19px; display:block; }
+  @media (min-width:701px){
+    .mute-btn{
+      top:44px;
+      right:max(16px, calc(50% - 224px));
+    }
   }
 </style>
 </head>
@@ -718,7 +744,9 @@
 <div class="stage">
 
   <audio id="bgSong" src="assets/song.m4a" loop preload="auto"></audio>
-  <button class="mute-btn" id="muteBtn" type="button" aria-label="Mute music">&#9835;</button>
+  <button class="mute-btn is-off" id="muteBtn" type="button" aria-label="Turn music on" aria-pressed="false" title="Music On / Off">
+    <svg id="muteIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
+  </button>
 
   <!-- OPENING -->
   <section id="opening" aria-label="Opening">
@@ -1013,30 +1041,114 @@ const WEDDING_START = '2027-01-02T00:00:00+05:30';
   const scrollCue = document.getElementById('scrollCue');
   const bgSong = document.getElementById('bgSong');
   const muteBtn = document.getElementById('muteBtn');
+  const muteIcon = document.getElementById('muteIcon');
+  const ICON_ON = '<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>';
+  const ICON_OFF = '<path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>';
+  let userMuted = false;
+  let retryHandler = null;
+  let audioCtx;
 
-  function playSong(){
-    bgSong.volume = 0.55;
-    if(!bgSong.paused) return;
-    const p = bgSong.play();
-    if(p && p.catch){
-      p.catch(function(){
-        const retry = function(){
-          document.removeEventListener('pointerdown', retry);
-          document.removeEventListener('touchstart', retry);
-          document.removeEventListener('keydown', retry);
-          if(bgSong.paused) playSong();
-        };
-        document.addEventListener('pointerdown', retry, {once:true});
-        document.addEventListener('touchstart', retry, {once:true, passive:true});
-        document.addEventListener('keydown', retry, {once:true});
-      });
+  function updateMuteUI(isPlaying){
+    if(isPlaying){
+      muteIcon.innerHTML = ICON_ON;
+      muteBtn.classList.remove('is-off');
+      muteBtn.setAttribute('aria-label', 'Turn music off');
+      muteBtn.setAttribute('aria-pressed', 'true');
+    } else {
+      muteIcon.innerHTML = ICON_OFF;
+      muteBtn.classList.add('is-off');
+      muteBtn.setAttribute('aria-label', 'Turn music on');
+      muteBtn.setAttribute('aria-pressed', 'false');
     }
   }
-  muteBtn.addEventListener('click', function(){
-    bgSong.muted = !bgSong.muted;
-    muteBtn.innerHTML = bgSong.muted ? '&#9835;&#x0338;' : '&#9835;';
-    muteBtn.style.opacity = bgSong.muted ? '.55' : '1';
+  updateMuteUI(false);
+
+  function clearRetryListeners(){
+    if(!retryHandler) return;
+    document.removeEventListener('pointerdown', retryHandler);
+    document.removeEventListener('touchstart', retryHandler);
+    document.removeEventListener('keydown', retryHandler);
+    retryHandler = null;
+  }
+
+  function stopAllAudio(resetTime){
+    clearRetryListeners();
+    try{
+      bgSong.pause();
+      if(resetTime) bgSong.currentTime = 0;
+    }catch(e){}
+    if(audioCtx && audioCtx.state === 'running'){
+      try{ audioCtx.suspend(); }catch(e){}
+    }
+    if('mediaSession' in navigator){
+      try{ navigator.mediaSession.playbackState = 'none'; }catch(e){}
+    }
+    updateMuteUI(false);
+  }
+
+  function playSong(){
+    if(document.hidden || userMuted) return;
+    bgSong.muted = false;
+    bgSong.volume = 0.55;
+    if(!bgSong.paused){
+      updateMuteUI(true);
+      return;
+    }
+    const p = bgSong.play();
+    if(p && p.then){
+      p.then(function(){
+        // Guard: if the user left/minimized before play resolved, stop immediately
+        if(document.hidden || userMuted){
+          stopAllAudio(false);
+          return;
+        }
+        clearRetryListeners();
+        updateMuteUI(true);
+      }).catch(function(){
+        updateMuteUI(false);
+        if(retryHandler || document.hidden || userMuted) return;
+        retryHandler = function(){
+          clearRetryListeners();
+          if(!document.hidden && !userMuted && bgSong.paused) playSong();
+        };
+        document.addEventListener('pointerdown', retryHandler, {once:true});
+        document.addEventListener('touchstart', retryHandler, {once:true, passive:true});
+        document.addEventListener('keydown', retryHandler, {once:true});
+      });
+    } else {
+      updateMuteUI(!bgSong.paused);
+    }
+  }
+
+  bgSong.addEventListener('play', function(){
+    if(document.hidden || userMuted){
+      stopAllAudio(false);
+    } else {
+      updateMuteUI(true);
+    }
   });
+  bgSong.addEventListener('pause', function(){ updateMuteUI(false); });
+
+  muteBtn.addEventListener('click', function(){
+    if(!bgSong.paused && !bgSong.muted){
+      userMuted = true;
+      stopAllAudio(false);
+    } else {
+      userMuted = false;
+      playSong();
+    }
+  });
+
+  // Stop all audio completely whenever user switches tab, minimizes, locks screen, or leaves/closes
+  document.addEventListener('visibilitychange', function(){
+    if(document.hidden){
+      stopAllAudio(false);
+    }
+  });
+  window.addEventListener('pagehide', function(){ stopAllAudio(true); });
+  window.addEventListener('beforeunload', function(){ stopAllAudio(true); });
+  window.addEventListener('unload', function(){ stopAllAudio(true); });
+  document.addEventListener('freeze', function(){ stopAllAudio(true); });
 
   if(scrollCue){
     scrollCue.addEventListener('click', function(){
@@ -1300,10 +1412,11 @@ const WEDDING_START = '2027-01-02T00:00:00+05:30';
   /* ---------- balloons ---------- */
   const field = document.getElementById('balloonField');
   const palette = ['#5c1220', '#c6a15b', '#efe4cc', '#4a2c17'];
-  let audioCtx;
   function pop(){
     try{
+      if(document.hidden) return;
       audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if(audioCtx.state === 'suspended') audioCtx.resume();
       const o = audioCtx.createOscillator();
       const g = audioCtx.createGain();
       o.type='sine'; o.frequency.setValueAtTime(520, audioCtx.currentTime);
